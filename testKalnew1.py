@@ -1,3 +1,4 @@
+from collections import deque
 import socket
 import threading
 import time
@@ -94,8 +95,8 @@ CAPTURE_THREAD_PRIORITY = "highest"  # "normal" | "above_normal" | "highest"
 MSS_USE_RAW_BUFFER = True
 CAPTURE_DXGI_TARGET_FPS = 0
 CAPTURE_DXGI_VIDEO_MODE = True
-CAPTURE_DXGI_ANCHOR_PAD = 128
-CAPTURE_DXGI_EDGE_MARGIN = 32
+CAPTURE_DXGI_ANCHOR_PAD = 256
+CAPTURE_DXGI_EDGE_MARGIN = 16
 CAPTURE_DXGI_FRAME_SHAPE_RETRIES = 2
 CAPTURE_DXGI_FORCE_CONTIGUOUS = True
 CAPTURE_FORCE_INPUT_SIZE_WHEN_LOCKED = True
@@ -154,7 +155,7 @@ TRACKING_VELOCITY_ALPHA = 1.0
 STICKY_BIAS_PX = 80.0
 TARGET_MAX_LOST_FRAMES = 8
 TARGET_LOCK_MAX_JUMP = 260  # kept for capture/tracking sanity when reacquiring
-PREDICTION_TIME = 0.001
+PREDICTION_TIME = 0.000
 KALMAN_MAX_DT = 0.06
 KALMAN_MIN_DT = 1.0 / 240.0
 MIN_MEAS_DT = 1.0 / 120.0
@@ -168,13 +169,25 @@ DELAY_COMP_MAX_S = 0.04
 DELAY_COMP_MIN_SPEED = 80.0
 EGO_MOTION_COMP_ENABLE = True
 EGO_MOTION_COMP_ALPHA = 0.30
-EGO_MOTION_COMP_GAIN_X = 0.87
-EGO_MOTION_COMP_GAIN_Y = 0.87
+EGO_MOTION_COMP_GAIN_X = 0.8
+EGO_MOTION_COMP_GAIN_Y = 0.8
 EGO_MOTION_COMP_MAX_PX_S = 3200.0
 EGO_MOTION_COMP_DECAY = 0.92
+EGO_MOTION_ERROR_GATE_ENABLE = True
+EGO_MOTION_ERROR_GATE_PX = 50
+EGO_MOTION_ERROR_GATE_NORMALIZE_BY_BOX = True
+EGO_MOTION_ERROR_GATE_NORM_THRESHOLD = 2.0
+EGO_MOTION_RESET_ON_SWITCH = True
+EGO_GAIN_MEASURE_ENABLE = False
+EGO_GAIN_MEASURE_MIN_CMD_PX_S = 120.0
+EGO_GAIN_MEASURE_FRAME_LAG = 1
+EGO_GAIN_MEASURE_MAX_DT_S = 0.05
+EGO_GAIN_MEASURE_MAX_ABS = 2.0
+EGO_GAIN_MEASURE_LOG_INTERVAL = 10
+EGO_GAIN_MEASURE_HISTORY = 256
 KALMAN_USE_CA_MODEL = False
 MAX_FRAME_AGE_S = 0.05
-DEBUG_LOG = True
+DEBUG_LOG = False
 PERF_LOG_ENABLE = True
 PERF_LOG_INTERVAL_S = 1.0
 PERF_LOG_WHEN_MODE_OFF = False
@@ -194,12 +207,12 @@ TRACKER_VELOCITY_MIN_DT = 1.0 / 300.0
 TRACKER_MAX_SPEED_PX_S = 2600.0
 
 PID_ENABLE = True
-PID_KP = 0.300
+PID_KP = 0.450
 PID_KI = 0.0
-PID_KD = 0.000
+PID_KD = 0.005
 PID_INTEGRAL_LIMIT = 20.0
 PID_ANTI_WINDUP_GAIN = 1.0
-PID_DERIVATIVE_ALPHA = 0.0
+PID_DERIVATIVE_ALPHA = 0.5
 PID_OUTPUT_MAX = 350.0
 PID_MICRO_ERROR_PX = 0
 PID_SOFT_ERROR_PX = 0
@@ -266,8 +279,10 @@ PYDIRECTINPUT_GAIN_Y = 1.0
 GHUB_GAIN_X = 1.0
 GHUB_GAIN_Y = 1.0
 GHUB_MAX_STEP = 127
+VK_RBUTTON = 0x02
 VK_XBUTTON1 = 0x05
 VK_XBUTTON2 = 0x06
+VK_F7 = 0x76
 
 CT_HEAD = 2
 T_HEAD = 4
@@ -1638,6 +1653,135 @@ class ObservedMotionTracker:
         return clamp(updates / max(1.0, float(warm_ramp)), 0.0, 1.0)
 
 
+class EgoMotionGainEstimator:
+    def __init__(
+        self,
+        *,
+        frame_lag=EGO_GAIN_MEASURE_FRAME_LAG,
+        min_cmd_speed=EGO_GAIN_MEASURE_MIN_CMD_PX_S,
+        max_dt=EGO_GAIN_MEASURE_MAX_DT_S,
+        max_abs_gain=EGO_GAIN_MEASURE_MAX_ABS,
+        history_size=EGO_GAIN_MEASURE_HISTORY,
+    ):
+        self.frame_lag = max(1, int(frame_lag))
+        self.min_cmd_speed = max(0.0, float(min_cmd_speed))
+        self.max_dt = max(1e-4, float(max_dt))
+        self.max_abs_gain = max(1e-3, float(max_abs_gain))
+        self.samples_x = deque(maxlen=max(8, int(history_size)))
+        self.samples_y = deque(maxlen=max(8, int(history_size)))
+        self.last_sample_x = 0.0
+        self.last_sample_y = 0.0
+        self.clear_interval()
+
+    def clear_interval(self):
+        self.prev_raw_x = None
+        self.prev_raw_y = None
+        self.sent_history = deque(maxlen=max(2, self.frame_lag + 1))
+
+    def reset(self, *, clear_samples=False):
+        self.clear_interval()
+        if clear_samples:
+            self.samples_x.clear()
+            self.samples_y.clear()
+            self.last_sample_x = 0.0
+            self.last_sample_y = 0.0
+
+    def _gain_from_axis(self, apparent_delta, dt, sent_velocity):
+        if not np.isfinite(dt) or dt <= 0.0 or dt > self.max_dt:
+            return None
+        if not np.isfinite(sent_velocity) or abs(sent_velocity) < self.min_cmd_speed:
+            return None
+        # A stationary world target should move opposite the injected mouse motion.
+        if apparent_delta * sent_velocity >= 0.0:
+            return None
+        gain = -float(apparent_delta) / (float(sent_velocity) * float(dt))
+        if (not np.isfinite(gain)) or gain <= 0.0 or gain > self.max_abs_gain:
+            return None
+        return float(gain)
+
+    def observe(self, raw_x, raw_y, dt, sent_vx, sent_vy):
+        accepted_x = False
+        accepted_y = False
+
+        if (
+            self.prev_raw_x is not None
+            and self.prev_raw_y is not None
+            and len(self.sent_history) >= self.frame_lag
+        ):
+            ref_sent_vx, ref_sent_vy = self.sent_history[-self.frame_lag]
+            apparent_dx = float(raw_x) - float(self.prev_raw_x)
+            apparent_dy = float(raw_y) - float(self.prev_raw_y)
+
+            gain_x = self._gain_from_axis(apparent_dx, dt, ref_sent_vx)
+            if gain_x is not None:
+                self.samples_x.append(gain_x)
+                self.last_sample_x = gain_x
+                accepted_x = True
+
+            gain_y = self._gain_from_axis(apparent_dy, dt, ref_sent_vy)
+            if gain_y is not None:
+                self.samples_y.append(gain_y)
+                self.last_sample_y = gain_y
+                accepted_y = True
+
+        self.prev_raw_x = float(raw_x)
+        self.prev_raw_y = float(raw_y)
+        self.sent_history.append((float(sent_vx), float(sent_vy)))
+        return accepted_x, accepted_y
+
+    @staticmethod
+    def _summary(samples):
+        if not samples:
+            return {
+                "count": 0,
+                "mean": 0.0,
+                "median": 0.0,
+            }
+        values = np.asarray(samples, dtype=np.float32)
+        return {
+            "count": int(values.size),
+            "mean": float(np.mean(values)),
+            "median": float(np.median(values)),
+        }
+
+    def snapshot(self):
+        sx = self._summary(self.samples_x)
+        sy = self._summary(self.samples_y)
+        return {
+            "samples_x": sx["count"],
+            "mean_x": sx["mean"],
+            "median_x": sx["median"],
+            "last_x": float(self.last_sample_x) if sx["count"] else 0.0,
+            "samples_y": sy["count"],
+            "mean_y": sy["mean"],
+            "median_y": sy["median"],
+            "last_y": float(self.last_sample_y) if sy["count"] else 0.0,
+        }
+
+
+def sync_ego_gain_state(shared_lock, state, enabled, snapshot=None):
+    summary = snapshot or {}
+    with shared_lock:
+        state["ego_gain_measure_enable"] = bool(enabled)
+        state["ego_gain_samples_x"] = int(summary.get("samples_x", 0))
+        state["ego_gain_mean_x"] = float(summary.get("mean_x", 0.0))
+        state["ego_gain_median_x"] = float(summary.get("median_x", 0.0))
+        state["ego_gain_last_x"] = float(summary.get("last_x", 0.0))
+        state["ego_gain_samples_y"] = int(summary.get("samples_y", 0))
+        state["ego_gain_mean_y"] = float(summary.get("mean_y", 0.0))
+        state["ego_gain_median_y"] = float(summary.get("median_y", 0.0))
+        state["ego_gain_last_y"] = float(summary.get("last_y", 0.0))
+
+
+def reset_ego_motion_state(shared_lock, state):
+    with shared_lock:
+        state["ctrl_sent_vx_ema"] = 0.0
+        state["ctrl_sent_vy_ema"] = 0.0
+        state["ctrl_sent_vx_last"] = 0.0
+        state["ctrl_sent_vy_last"] = 0.0
+        state["ctrl_last_send_tick"] = 0.0
+
+
 def build_motion_tracker(
     strategy_name,
     *,
@@ -1661,7 +1805,7 @@ def build_motion_tracker(
 
 def pick_sticky_target(detections, screen_center, locked_point=None, *, sticky_bias=STICKY_BIAS_PX):
     if not detections:
-        return None
+        return None, {"locked_idx": None, "selected_idx": None, "switched": False}
 
     locked_idx = None
     if locked_point is not None:
@@ -1673,6 +1817,7 @@ def pick_sticky_target(detections, screen_center, locked_point=None, *, sticky_b
 
     center_x, center_y = screen_center
     best_det = None
+    best_idx = None
     best_score = float("inf")
     best_conf = -1.0
     for idx, det in enumerate(detections):
@@ -1681,9 +1826,14 @@ def pick_sticky_target(detections, screen_center, locked_point=None, *, sticky_b
             score -= float(sticky_bias)
         if score < best_score or (abs(score - best_score) <= 1e-6 and det["conf"] > best_conf):
             best_det = det
+            best_idx = idx
             best_score = score
             best_conf = float(det["conf"])
-    return best_det
+    return best_det, {
+        "locked_idx": locked_idx,
+        "selected_idx": best_idx,
+        "switched": (locked_idx is not None and best_idx is not None and best_idx != locked_idx),
+    }
 
 
 PID_RUNTIME_PARAM_SPECS = (
@@ -1711,6 +1861,12 @@ PID_RUNTIME_PARAM_SPECS = (
     {"key": "ego_motion_comp_enable", "label": "Ego Motion Comp", "type": "bool"},
     {"key": "ego_motion_comp_gain_x", "label": "Ego Comp Gain X", "type": "number", "step": 0.001},
     {"key": "ego_motion_comp_gain_y", "label": "Ego Comp Gain Y", "type": "number", "step": 0.001},
+    {"key": "ego_motion_error_gate_enable", "label": "Ego Error Gate", "type": "bool"},
+    {"key": "ego_motion_error_gate_px", "label": "Ego Gate Error (px)", "type": "number", "step": 1.0},
+    {"key": "ego_motion_error_gate_normalize_by_box", "label": "Ego Gate Normalize By Box", "type": "bool"},
+    {"key": "ego_motion_error_gate_norm_threshold", "label": "Ego Gate Norm Threshold", "type": "number", "step": 0.01},
+    {"key": "ego_motion_reset_on_switch", "label": "Reset Ego On Switch", "type": "bool"},
+    {"key": "ego_gain_measure_enable", "label": "Measure Ego Gain", "type": "bool"},
 )
 
 
@@ -1735,6 +1891,12 @@ def build_pid_runtime_defaults():
         "ego_motion_comp_enable": bool(EGO_MOTION_COMP_ENABLE),
         "ego_motion_comp_gain_x": float(EGO_MOTION_COMP_GAIN_X),
         "ego_motion_comp_gain_y": float(EGO_MOTION_COMP_GAIN_Y),
+        "ego_motion_error_gate_enable": bool(EGO_MOTION_ERROR_GATE_ENABLE),
+        "ego_motion_error_gate_px": float(EGO_MOTION_ERROR_GATE_PX),
+        "ego_motion_error_gate_normalize_by_box": bool(EGO_MOTION_ERROR_GATE_NORMALIZE_BY_BOX),
+        "ego_motion_error_gate_norm_threshold": float(EGO_MOTION_ERROR_GATE_NORM_THRESHOLD),
+        "ego_motion_reset_on_switch": bool(EGO_MOTION_RESET_ON_SWITCH),
+        "ego_gain_measure_enable": bool(EGO_GAIN_MEASURE_ENABLE),
     }
 
 
@@ -1824,7 +1986,14 @@ class RuntimePIDConfig:
                 "anti_windup_gain",
             ):
                 numeric_value = clamp(numeric_value, 0.0, 1.0)
-            elif key in ("sticky_bias_px", "prediction_time", "kalman_process_noise", "kalman_measurement_noise"):
+            elif key in (
+                "sticky_bias_px",
+                "prediction_time",
+                "kalman_process_noise",
+                "kalman_measurement_noise",
+                "ego_motion_error_gate_px",
+                "ego_motion_error_gate_norm_threshold",
+            ):
                 numeric_value = max(1e-6, numeric_value)
             elif key in ("ego_motion_comp_gain_x", "ego_motion_comp_gain_y"):
                 numeric_value = max(0.0, numeric_value)
@@ -1891,6 +2060,7 @@ def build_pid_status_snapshot(shared_lock, state):
     with shared_lock:
         mode = int(state.get("mode", 0))
         aimmode = int(state.get("aimmode", 0))
+        tracking_require_rmb = bool(state.get("tracking_require_rmb", False))
         target_ts = float(state.get("target_ts", 0.0))
         age_ms = 0.0
         if target_ts > 0.0:
@@ -1901,6 +2071,7 @@ def build_pid_status_snapshot(shared_lock, state):
             "mode_label": mode_labels.get(mode, str(mode)),
             "aimmode": aimmode,
             "aimmode_label": "HEAD" if aimmode == 0 else "BODY",
+            "tracking_require_rmb": tracking_require_rmb,
             "tracking_strategy": normalize_tracking_strategy(
                 state.get("tracking_strategy", TRACKING_STRATEGY_DEFAULT)
             ),
@@ -1915,6 +2086,15 @@ def build_pid_status_snapshot(shared_lock, state):
             "aim_dx": int(state.get("aim_dx", 0)),
             "aim_dy": int(state.get("aim_dy", 0)),
             "target_age_ms": age_ms,
+            "ego_gain_measure_enable": bool(state.get("ego_gain_measure_enable", False)),
+            "ego_gain_samples_x": int(state.get("ego_gain_samples_x", 0)),
+            "ego_gain_mean_x": float(state.get("ego_gain_mean_x", 0.0)),
+            "ego_gain_median_x": float(state.get("ego_gain_median_x", 0.0)),
+            "ego_gain_last_x": float(state.get("ego_gain_last_x", 0.0)),
+            "ego_gain_samples_y": int(state.get("ego_gain_samples_y", 0)),
+            "ego_gain_mean_y": float(state.get("ego_gain_mean_y", 0.0)),
+            "ego_gain_median_y": float(state.get("ego_gain_median_y", 0.0)),
+            "ego_gain_last_y": float(state.get("ego_gain_last_y", 0.0)),
         }
 
 
@@ -2147,8 +2327,11 @@ def build_pid_frontend_html():
       const targetText = status.target_found
         ? `locked cls=${status.target_cls} age=${status.target_age_ms.toFixed(1)}ms`
         : "not locked";
+      const egoGainText = status.ego_gain_measure_enable
+        ? ` | egoGain X ${status.ego_gain_samples_x ? status.ego_gain_median_x.toFixed(3) : "--"} n=${status.ego_gain_samples_x} | Y ${status.ego_gain_samples_y ? status.ego_gain_median_y.toFixed(3) : "--"} n=${status.ego_gain_samples_y}`
+        : "";
       runtimeStatus.textContent =
-        `Runtime ${status.running ? "running" : "stopped"} | mode ${status.mode_label} | aim ${status.aimmode_label} | track ${status.tracking_strategy_label} | target ${targetText} | speed ${status.target_speed.toFixed(1)} px/s | cmd (${status.aim_dx}, ${status.aim_dy})`;
+        `Runtime ${status.running ? "running" : "stopped"} | mode ${status.mode_label} | aim ${status.aimmode_label} | track ${status.tracking_strategy_label}${status.tracking_require_rmb ? " (RMB)" : ""} | target ${targetText} | speed ${status.target_speed.toFixed(1)} px/s | cmd (${status.aim_dx}, ${status.aim_dy})${egoGainText}`;
       runtimeStatus.className = `status-bar ${status.running ? "good" : "bad"}`;
     }
 
@@ -3162,15 +3345,17 @@ def main():
 
     mode = 0      # 0=off, 1=T only, 2=CT only, 3=T+CT heads
     aimmode = 0   # 0=head, 1=body
+    tracking_require_rmb = False
     use_kalman = TRACKING_STRATEGY_DEFAULT == TRACKING_STRATEGY_KALMAN
     last_toggle = 0.0
-    last_kalman_toggle = 0.0
+    last_tracking_gate_toggle = 0.0
     running = True
 
     shared_lock = threading.Lock()
     state = {
         "mode": mode,
         "aimmode": aimmode,
+        "tracking_require_rmb": tracking_require_rmb,
         "running": running,
         "last_target_full": CENTER,
         "capture_focus_full": CENTER,
@@ -3187,7 +3372,18 @@ def main():
         "ctrl_send_ema": 0.0,
         "ctrl_sent_vx_ema": 0.0,
         "ctrl_sent_vy_ema": 0.0,
+        "ctrl_sent_vx_last": 0.0,
+        "ctrl_sent_vy_last": 0.0,
         "ctrl_last_send_tick": 0.0,
+        "ego_gain_measure_enable": False,
+        "ego_gain_samples_x": 0,
+        "ego_gain_mean_x": 0.0,
+        "ego_gain_median_x": 0.0,
+        "ego_gain_last_x": 0.0,
+        "ego_gain_samples_y": 0,
+        "ego_gain_mean_y": 0.0,
+        "ego_gain_median_y": 0.0,
+        "ego_gain_last_y": 0.0,
     }
     pid_runtime = RuntimePIDConfig()
     perf = RuntimePerf()
@@ -3304,1002 +3500,12 @@ def main():
         finally:
             capture_source.close()
 
-    def legacy_inference_loop():
-        nonlocal running, kalman_initialized, last_kalman_ts
-        tracker = None
-        tracker_active = False
-        tracker_warned_unavailable = False
-        tracker_streak = 0
-        inf_count = 0
-        smooth_x = float(CENTER[0])
-        smooth_y = float(CENTER[1])
-        filtered_vx = 0.0
-        filtered_vy = 0.0
-        lead_filtered_x = float(CENTER[0])
-        lead_filtered_y = float(CENTER[1])
-        last_meas_ts = 0.0
-        last_meas_x = float(CENTER[0])
-        last_meas_y = float(CENTER[1])
-        last_speed = 0.0
-        catchup_gain = 0.0
-        catchup_rel_prev = 0.0
-        catchup_has_prev = False
-        tracker_vx = 0.0
-        tracker_vy = 0.0
-        tracker_v_valid = False
-        tracker_speed = 0.0
-        last_tracker_ts = 0.0
-        last_tracker_cx_full = float(CENTER[0])
-        last_tracker_cy_full = float(CENTER[1])
-        tracker_box_local = None
-        tracker_frame_shape = None
-        last_tracker_update_err_ts = 0.0
-        last_backend_err_ts = 0.0
-        miss_count = 0
-        bezier_curve_sign = 1.0
-        last_pid_ts = time.time()
-        pid_snapshot = pid_runtime.snapshot()
-        pid_x = PIDController(
-            pid_snapshot["kp"],
-            pid_snapshot["ki"],
-            pid_snapshot["kd"],
-            integral_limit=pid_snapshot["integral_limit"],
-            anti_windup_gain=pid_snapshot["anti_windup_gain"],
-            derivative_alpha=pid_snapshot["derivative_alpha"],
-            output_limit=pid_snapshot["output_limit"],
-        )
-        pid_y = PIDController(
-            pid_snapshot["kp"],
-            pid_snapshot["ki"],
-            pid_snapshot["kd"],
-            integral_limit=pid_snapshot["integral_limit"],
-            anti_windup_gain=pid_snapshot["anti_windup_gain"],
-            derivative_alpha=pid_snapshot["derivative_alpha"],
-            output_limit=pid_snapshot["output_limit"],
-        )
-        last_pid_version = int(pid_snapshot["version"])
-        last_pid_reset_token = int(pid_snapshot["reset_token"])
-        last_accel_mag = 0.0
-        velocity_stop_latched = True
-        moving_lag_bias_x = 0.0
-        moving_lag_bias_y = 0.0
-        kalman_q_eye = np.eye(kalman_state_dim, dtype=np.float32)
-        kalman_r_eye = np.eye(2, dtype=np.float32)
-        measurement = np.zeros((2, 1), dtype=np.float32)
-
-        while running:
-            with shared_lock:
-                local_mode = state["mode"]
-                local_aimmode = state["aimmode"]
-                local_use_kalman = state["use_kalman"]
-                prev_target_found = state["target_found"]
-                prev_tx, prev_ty = state["last_target_full"]
-                prev_target_cls = state["target_cls"]
-                ctrl_cmd_age_ema = float(state.get("ctrl_cmd_age_ema", 0.0))
-                ctrl_send_ema = float(state.get("ctrl_send_ema", 0.0))
-                ctrl_sent_vx_ema = float(state.get("ctrl_sent_vx_ema", 0.0))
-                ctrl_sent_vy_ema = float(state.get("ctrl_sent_vy_ema", 0.0))
-            pid_snapshot = pid_runtime.snapshot()
-            pid_version = int(pid_snapshot["version"])
-            pid_reset_token = int(pid_snapshot["reset_token"])
-            if pid_version != last_pid_version:
-                apply_pid_runtime_to_controllers(pid_x, pid_y, pid_snapshot)
-                last_pid_version = pid_version
-            if pid_reset_token != last_pid_reset_token:
-                pid_x.reset()
-                pid_y.reset()
-                last_pid_reset_token = pid_reset_token
-            pid_enable = bool(pid_snapshot["enable"])
-            if local_mode == 0:
-                with shared_lock:
-                    state["target_found"] = False
-                    state["target_speed"] = 0.0
-                    state["capture_focus_full"] = CENTER
-                    state["target_cls"] = -1
-                kalman_initialized = False
-                tracker_active = False
-                tracker_streak = 0
-                filtered_vx = 0.0
-                filtered_vy = 0.0
-                catchup_gain = 0.0
-                catchup_rel_prev = 0.0
-                catchup_has_prev = False
-                tracker_vx = 0.0
-                tracker_vy = 0.0
-                tracker_v_valid = False
-                tracker_speed = 0.0
-                last_tracker_ts = 0.0
-                tracker_box_local = None
-                tracker_frame_shape = None
-                lead_filtered_x = float(CENTER[0])
-                lead_filtered_y = float(CENTER[1])
-                smooth_x = float(CENTER[0])
-                smooth_y = float(CENTER[1])
-                miss_count = 0
-                bezier_curve_sign = 1.0
-                last_accel_mag = 0.0
-                last_pid_ts = time.time()
-                pid_x.reset()
-                pid_y.reset()
-                velocity_stop_latched = True
-                moving_lag_bias_x = 0.0
-                moving_lag_bias_y = 0.0
-                time.sleep(0.002)
-                continue
-
-            try:
-                packet = get_latest(frame_queue, 0.01)
-            except queue.Empty:
-                time.sleep(0.001)
-                continue
-            frame = packet["frame"]
-            cap = packet["capture"]
-            frame_ts = packet["ts"]
-            capture_ts = packet.get("capture_ts", frame_ts)
-            loop_perf_start = time.perf_counter()
-            yolo_elapsed_s = 0.0
-            tracker_elapsed_s = 0.0
-            backend_pre_s = None
-            backend_exec_s = None
-            backend_post_s = None
-
-            frame_age = max(0.0, time.time() - frame_ts)
-            if frame_age > MAX_FRAME_AGE_S:
-                perf.record_inference(
-                    frame_age_s=frame_age,
-                    loop_s=time.perf_counter() - loop_perf_start,
-                    stale_drop=True,
-                    target_found=False,
-                    yolo_s=yolo_elapsed_s,
-                    tracker_s=tracker_elapsed_s,
-                )
-                time.sleep(0.0005)
-                continue
-
-            ct_aim = CT_HEAD - (1 if local_aimmode == 1 else 0)
-            t_aim = T_HEAD - (1 if local_aimmode == 1 else 0)
-            if local_mode == 3:
-                target_classes = np.array([T_HEAD, CT_HEAD], dtype=np.int32)
-            elif local_mode == 1:
-                target_classes = np.array([t_aim], dtype=np.int32)
-            else:
-                target_classes = np.array([ct_aim], dtype=np.int32)
-            target_cls = int(target_classes[0])
-            selected_cls = int(prev_target_cls) if int(prev_target_cls) in target_classes else target_cls
-
-            bbox = None
-            used_tracker = False
-            best_conf = 0.0
-
-            effective_interval = YOLO_INTERVAL_FAST if last_speed >= FAST_TARGET_SPEED else YOLO_INTERVAL
-            tracker_interval = max(1, int(effective_interval))
-            if TRACKER_ENABLE and tracker_interval <= 1:
-                tracker_interval = max(2, int(TRACKER_MIN_INTERVAL))
-            current_frame_shape = tuple(frame.shape[:2])
-            if (
-                TRACKER_ENABLE
-                and TRACKER_REQUIRE_SAME_FRAME_SHAPE
-                and tracker_active
-                and (tracker_frame_shape is not None)
-                and (current_frame_shape != tracker_frame_shape)
-            ):
-                tracker_active = False
-                tracker_streak = 0
-                tracker_v_valid = False
-                tracker_speed = 0.0
-                last_tracker_ts = 0.0
-                tracker_box_local = None
-                tracker_frame_shape = None
-            use_tracker_step = (
-                TRACKER_ENABLE
-                and
-                tracker_active
-                and tracker is not None
-                and tracker_streak < TRACKER_MAX_STREAK
-                and (inf_count % tracker_interval != 0)
-            )
-
-            if use_tracker_step:
-                tracker_t0 = time.perf_counter()
-                ok = False
-                tracked = None
-                try:
-                    ok, tracked = tracker.update(frame)
-                except cv2.error as e:
-                    now_track_err = time.time()
-                    if now_track_err - last_tracker_update_err_ts > TRACKER_UPDATE_ERROR_LOG_COOLDOWN_S:
-                        print(f"[WARN] tracker.update failed; disabling tracker this cycle ({e})")
-                        last_tracker_update_err_ts = now_track_err
-                tracker_elapsed_s += time.perf_counter() - tracker_t0
-                if ok:
-                    tracker_frame_shape = current_frame_shape
-                    x, y, w, h = tracked
-                    w_i = int(max(1, w))
-                    h_i = int(max(1, h))
-                    cand_bbox = (int(x), int(y), int(x + w_i), int(y + h_i))
-                    cand_cx_full = cap["left"] + (cand_bbox[0] + cand_bbox[2]) // 2
-                    cand_cy_full = cap["top"] + (cand_bbox[1] + cand_bbox[3]) // 2
-                    tracker_consistent = True
-
-                    if prev_target_found:
-                        jump_pad = min(ASSOC_MAX_JUMP_PAD, abs(last_speed) * ASSOC_SPEED_JUMP_GAIN)
-                        max_jump_sq = (TARGET_LOCK_MAX_JUMP + jump_pad) ** 2
-                        dx_track = cand_cx_full - prev_tx
-                        dy_track = cand_cy_full - prev_ty
-                        dist_track = (dx_track * dx_track) + (dy_track * dy_track)
-                        tracker_consistent = dist_track <= max_jump_sq
-
-                    if tracker_consistent:
-                        now_track = time.time()
-                        dt_track = (
-                            max(TRACKER_VELOCITY_MIN_DT, now_track - last_tracker_ts)
-                            if last_tracker_ts > 0.0
-                            else 0.0
-                        )
-                        if dt_track > 0.0:
-                            tvx = (cand_cx_full - last_tracker_cx_full) / dt_track
-                            tvy = (cand_cy_full - last_tracker_cy_full) / dt_track
-                            tspeed = float(np.hypot(tvx, tvy))
-                            if tspeed > TRACKER_MAX_SPEED_PX_S and tspeed > 1e-6:
-                                tscale = TRACKER_MAX_SPEED_PX_S / tspeed
-                                tvx *= tscale
-                                tvy *= tscale
-                                tspeed = TRACKER_MAX_SPEED_PX_S
-                            tracker_vx = tvx
-                            tracker_vy = tvy
-                            tracker_speed = tspeed
-                            tracker_v_valid = True
-                        else:
-                            tracker_v_valid = False
-                            tracker_speed = 0.0
-                        last_tracker_ts = now_track
-                        last_tracker_cx_full = float(cand_cx_full)
-                        last_tracker_cy_full = float(cand_cy_full)
-
-                        bbox = cand_bbox
-                        tracker_box_local = cand_bbox
-                        best_conf = TRACKER_MEASUREMENT_CONF
-                        used_tracker = True
-                        tracker_streak += 1
-                    else:
-                        tracker_active = False
-                        tracker_streak = 0
-                        tracker_v_valid = False
-                        tracker_speed = 0.0
-                        last_tracker_ts = 0.0
-                        tracker_box_local = None
-                        tracker_frame_shape = None
-                else:
-                    tracker_active = False
-                    tracker_streak = 0
-                    tracker_v_valid = False
-                    tracker_speed = 0.0
-                    last_tracker_ts = 0.0
-                    tracker_box_local = None
-                    tracker_frame_shape = None
-
-            if bbox is None:
-                tracker_streak = 0
-                best_conf = 0.0
-                try:
-                    yolo_t0 = time.perf_counter()
-                    query_classes = target_classes if target_classes.size > 1 else int(target_classes[0])
-                    xyxy, cls_ids, confs = backend.predict(frame, query_classes)
-                    yolo_elapsed_s += time.perf_counter() - yolo_t0
-                    backend_pre_s = getattr(backend, "last_preprocess_s", None)
-                    backend_exec_s = getattr(backend, "last_infer_s", None)
-                    backend_post_s = getattr(backend, "last_postprocess_s", None)
-                except Exception as e:
-                    now_err = time.time()
-                    if now_err - last_backend_err_ts > 1.0:
-                        print(f"[WARN] backend inference failed: {e}")
-                        last_backend_err_ts = now_err
-                    perf.record_inference(
-                        frame_age_s=frame_age,
-                        loop_s=time.perf_counter() - loop_perf_start,
-                        stale_drop=False,
-                        target_found=False,
-                        yolo_s=yolo_elapsed_s,
-                        tracker_s=tracker_elapsed_s,
-                        backend_pre_s=backend_pre_s,
-                        backend_exec_s=backend_exec_s,
-                        backend_post_s=backend_post_s,
-                    )
-                    continue
-                if xyxy.size > 0:
-                    if cls_ids.size == confs.size and np.all(np.isin(cls_ids, target_classes)):
-                        class_mask = confs >= DETECTION_MIN_CONF
-                    else:
-                        class_mask = np.isin(cls_ids, target_classes) & (confs >= DETECTION_MIN_CONF)
-                    if np.any(class_mask):
-                        candidates = xyxy[class_mask]
-                        cand_cls = cls_ids[class_mask]
-                        cand_confs = confs[class_mask]
-                        cx = (candidates[:, 0] + candidates[:, 2]) // 2
-                        cy = (candidates[:, 1] + candidates[:, 3]) // 2
-                        cx_full = cap["left"] + cx
-                        cy_full = cap["top"] + cy
-
-                        if prev_target_found:
-                            ref_vx = filtered_vx
-                            ref_vy = filtered_vy
-                            if tracker_v_valid:
-                                ref_vx = (1.0 - TRACKER_VELOCITY_REF_BLEND) * ref_vx + (
-                                    TRACKER_VELOCITY_REF_BLEND * tracker_vx
-                                )
-                                ref_vy = (1.0 - TRACKER_VELOCITY_REF_BLEND) * ref_vy + (
-                                    TRACKER_VELOCITY_REF_BLEND * tracker_vy
-                                )
-                            ref_x = prev_tx + (ref_vx * ASSOC_PREDICT_DT)
-                            ref_y = prev_ty + (ref_vy * ASSOC_PREDICT_DT)
-                            dx_lock = cx_full - ref_x
-                            dy_lock = cy_full - ref_y
-                            dist = (dx_lock * dx_lock) + (dy_lock * dy_lock)
-                            jump_pad = min(ASSOC_MAX_JUMP_PAD, abs(last_speed) * ASSOC_SPEED_JUMP_GAIN)
-                            max_jump_sq = (TARGET_LOCK_MAX_JUMP + jump_pad) ** 2
-                            jump_mask = dist <= max_jump_sq
-
-                            if abs(filtered_vx) + abs(filtered_vy) > 1e-3:
-                                step_x = cx_full - prev_tx
-                                step_y = cy_full - prev_ty
-                                dot_motion = (step_x * filtered_vx) + (step_y * filtered_vy)
-                                motion_mask = dot_motion >= -MOTION_BACKTRACK_TOL
-                            else:
-                                motion_mask = np.ones_like(jump_mask, dtype=bool)
-
-                            assoc_mask = jump_mask & motion_mask
-                            if np.any(assoc_mask):
-                                gated = candidates[assoc_mask]
-                                gated_cls = cand_cls[assoc_mask]
-                                gated_conf = cand_confs[assoc_mask]
-                                dist = dist[assoc_mask]
-                                score = dist / np.maximum(0.05, gated_conf)
-                                best_idx = int(np.argmin(score))
-                                bbox = tuple(map(int, gated[best_idx]))
-                                selected_cls = int(gated_cls[best_idx])
-                                best_conf = float(gated_conf[best_idx])
-                        else:
-                            crop_cx = cap["width"] // 2
-                            crop_cy = cap["height"] // 2
-                            dx_center = cx - crop_cx
-                            dy_center = cy - crop_cy
-                            dist = (dx_center * dx_center) + (dy_center * dy_center)
-                            score = dist / np.maximum(0.05, cand_confs)
-                            best_idx = int(np.argmin(score))
-                            bbox = tuple(map(int, candidates[best_idx]))
-                            selected_cls = int(cand_cls[best_idx])
-                            best_conf = float(cand_confs[best_idx])
-
-                if bbox is not None:
-                    if TRACKER_ENABLE:
-                        should_init_tracker = (not tracker_active) or (tracker is None)
-                        if (not should_init_tracker) and (best_conf >= TRACKER_REINIT_CONF):
-                            overlap = bbox_iou_xyxy(bbox, tracker_box_local)
-                            if overlap < TRACKER_REINIT_MIN_IOU:
-                                should_init_tracker = True
-
-                        if should_init_tracker:
-                            tracker = create_tracker()
-                            if tracker is None and not tracker_warned_unavailable:
-                                print(
-                                    "[WARN] No OpenCV tracker backend available "
-                                    "(MOSSE/KCF/CSRT/MIL). Running YOLO-only."
-                                )
-                                tracker_warned_unavailable = True
-                            tracker_active = False
-                            if tracker is not None:
-                                x1, y1, x2, y2 = bbox
-                                w = max(1, x2 - x1)
-                                h = max(1, y2 - y1)
-                                try:
-                                    tracker_init_result = tracker.init(frame, (x1, y1, w, h))
-                                except cv2.error as e:
-                                    tracker_init_result = False
-                                    now_track_err = time.time()
-                                    if now_track_err - last_tracker_update_err_ts > TRACKER_UPDATE_ERROR_LOG_COOLDOWN_S:
-                                        print(f"[WARN] tracker.init failed ({e})")
-                                        last_tracker_update_err_ts = now_track_err
-                                tracker_active = True if tracker_init_result is None else bool(tracker_init_result)
-                                if tracker_active:
-                                    tracker_box_local = bbox
-                                    tracker_frame_shape = current_frame_shape
-                                    tracker_streak = 0
-                                    tracker_v_valid = False
-                                    tracker_speed = 0.0
-                                    last_tracker_ts = 0.0
-                                else:
-                                    tracker_box_local = None
-                                    tracker_frame_shape = None
-
-            inf_count += 1
-
-            if bbox is None:
-                miss_count += 1
-                if prev_target_found and miss_count < MISS_HYSTERESIS_FRAMES:
-                    hold_focus_x = clamp(
-                        last_meas_x + (filtered_vx * PREDICTIVE_CAPTURE_LEAD_S),
-                        0,
-                        SCREEN_W - 1,
-                    )
-                    hold_focus_y = clamp(
-                        last_meas_y + (filtered_vy * PREDICTIVE_CAPTURE_LEAD_S),
-                        0,
-                        SCREEN_H - 1,
-                    )
-                    with shared_lock:
-                        state["capture_focus_full"] = (int(hold_focus_x), int(hold_focus_y))
-                        state["target_speed"] = max(0.0, last_speed * 0.85)
-                        state["target_ts"] = time.time()
-                    perf.record_inference(
-                        frame_age_s=frame_age,
-                        loop_s=time.perf_counter() - loop_perf_start,
-                        stale_drop=False,
-                        target_found=True,
-                        yolo_s=yolo_elapsed_s,
-                        tracker_s=tracker_elapsed_s,
-                        backend_pre_s=backend_pre_s,
-                        backend_exec_s=backend_exec_s,
-                        backend_post_s=backend_post_s,
-                    )
-                    continue
-
-                with shared_lock:
-                    state["target_found"] = False
-                    state["target_speed"] = 0.0
-                    state["capture_focus_full"] = CENTER
-                    state["target_cls"] = -1
-                kalman_initialized = False
-                tracker_active = False
-                last_speed = 0.0
-                filtered_vx = 0.0
-                filtered_vy = 0.0
-                catchup_gain = 0.0
-                catchup_rel_prev = 0.0
-                catchup_has_prev = False
-                tracker_v_valid = False
-                tracker_speed = 0.0
-                tracker_box_local = None
-                tracker_frame_shape = None
-                last_accel_mag = 0.0
-                lead_filtered_x = float(CENTER[0])
-                lead_filtered_y = float(CENTER[1])
-                smooth_x = float(CENTER[0])
-                smooth_y = float(CENTER[1])
-                miss_count = 0
-                last_pid_ts = time.time()
-                pid_x.reset()
-                pid_y.reset()
-                bezier_curve_sign = 1.0 if np.random.rand() >= 0.5 else -1.0
-                velocity_stop_latched = True
-                moving_lag_bias_x = 0.0
-                moving_lag_bias_y = 0.0
-                perf.record_inference(
-                    frame_age_s=frame_age,
-                    loop_s=time.perf_counter() - loop_perf_start,
-                    stale_drop=False,
-                    target_found=False,
-                    yolo_s=yolo_elapsed_s,
-                    tracker_s=tracker_elapsed_s,
-                    backend_pre_s=backend_pre_s,
-                    backend_exec_s=backend_exec_s,
-                    backend_post_s=backend_post_s,
-                )
-                continue
-
-            x1, y1, x2, y2 = bbox
-            miss_count = 0
-            box_h = max(1, y2 - y1)
-
-            cx_crop = (x1 + x2) // 2
-            cy_crop = (y1 + y2) // 2
-            cx_full = cap["left"] + cx_crop
-            cy_full = cap["top"] + cy_crop
-
-            if prev_target_found and (not used_tracker):
-                jump_dist = float(np.hypot(float(cx_full - prev_tx), float(cy_full - prev_ty)))
-                jump_limit = MEAS_JUMP_REJECT_BASE_PX + min(140.0, last_speed * MEAS_JUMP_REJECT_SPEED_GAIN)
-                if (jump_dist > jump_limit) and (best_conf < MEAS_JUMP_REJECT_CONF):
-                    hold_focus_x = clamp(last_meas_x, 0, SCREEN_W - 1)
-                    hold_focus_y = clamp(last_meas_y, 0, SCREEN_H - 1)
-                    with shared_lock:
-                        state["capture_focus_full"] = (int(hold_focus_x), int(hold_focus_y))
-                        state["target_speed"] = max(0.0, last_speed * 0.80)
-                        state["target_ts"] = time.time()
-                    perf.record_inference(
-                        frame_age_s=frame_age,
-                        loop_s=time.perf_counter() - loop_perf_start,
-                        stale_drop=False,
-                        target_found=True,
-                        yolo_s=yolo_elapsed_s,
-                        tracker_s=tracker_elapsed_s,
-                        backend_pre_s=backend_pre_s,
-                        backend_exec_s=backend_exec_s,
-                        backend_post_s=backend_post_s,
-                    )
-                    continue
-
-            measurement[0, 0] = np.float32(cx_full)
-            measurement[1, 0] = np.float32(cy_full)
-
-            now_k = time.time()
-            if used_tracker and best_conf <= 0.0:
-                measurement_conf = TRACKER_MEASUREMENT_CONF
-            else:
-                measurement_conf = max(DETECTION_MIN_CONF, best_conf)
-            if not kalman_initialized:
-                if kalman_state_dim == 6:
-                    kalman.statePost = np.array(
-                        [[cx_full], [cy_full], [0], [0], [0], [0]],
-                        dtype=np.float32,
-                    )
-                else:
-                    kalman.statePost = np.array([[cx_full], [cy_full], [0], [0]], dtype=np.float32)
-                kalman_initialized = True
-                last_kalman_ts = now_k
-                last_meas_ts = now_k
-                last_meas_x = float(cx_full)
-                last_meas_y = float(cy_full)
-                filtered_vx = 0.0
-                filtered_vy = 0.0
-                last_tracker_ts = now_k
-                last_tracker_cx_full = float(cx_full)
-                last_tracker_cy_full = float(cy_full)
-                lead_filtered_x = float(cx_full)
-                lead_filtered_y = float(cy_full)
-                last_pid_ts = now_k
-                pid_x.reset()
-                pid_y.reset()
-                velocity_stop_latched = True
-
-            if local_use_kalman:
-                dt = float(np.clip(now_k - last_kalman_ts, KALMAN_MIN_DT, KALMAN_MAX_DT))
-                last_kalman_ts = now_k
-                kalman.transitionMatrix[0, 2] = dt
-                kalman.transitionMatrix[1, 3] = dt
-                if kalman_state_dim == 6:
-                    dt2_half = 0.5 * dt * dt
-                    kalman.transitionMatrix[0, 4] = dt2_half
-                    kalman.transitionMatrix[1, 5] = dt2_half
-                    kalman.transitionMatrix[2, 4] = dt
-                    kalman.transitionMatrix[3, 5] = dt
-
-                speed_ratio_q = clamp(last_speed / max(1e-6, ADAPTIVE_SPEED_MAX), 0.0, 1.0)
-                accel_ratio_q = clamp(last_accel_mag / max(1e-6, MAX_ACCEL_PX_S2), 0.0, 1.0)
-                process_noise = KALMAN_PROCESS_NOISE_BASE * (
-                    1.0
-                    + (KALMAN_PROCESS_NOISE_SPEED_GAIN * speed_ratio_q)
-                    + (KALMAN_PROCESS_NOISE_ACCEL_GAIN * accel_ratio_q)
-                )
-                conf_norm = clamp(
-                    (measurement_conf - KALMAN_MEAS_NOISE_MIN_CONF)
-                    / max(1e-6, (1.0 - KALMAN_MEAS_NOISE_MIN_CONF)),
-                    0.0,
-                    1.0,
-                )
-                meas_noise = KALMAN_MEAS_NOISE_BASE * (
-                    1.0 + ((1.0 - conf_norm) * KALMAN_MEAS_NOISE_LOW_CONF_GAIN)
-                )
-                if used_tracker:
-                    meas_noise *= 1.15
-                kalman.processNoiseCov[:] = kalman_q_eye * np.float32(process_noise)
-                kalman.measurementNoiseCov[:] = kalman_r_eye * np.float32(meas_noise)
-
-                kalman.predict()
-                kalman.correct(measurement)
-
-                state_post = kalman.statePost
-                state_x = float(state_post[0, 0])
-                state_y = float(state_post[1, 0])
-                vx = float(state_post[2, 0])
-                vy = float(state_post[3, 0])
-                if kalman_state_dim == 6:
-                    ax = float(state_post[4, 0])
-                    ay = float(state_post[5, 0])
-                else:
-                    ax = 0.0
-                    ay = 0.0
-
-                meas_dt = max(MIN_MEAS_DT, now_k - last_meas_ts) if last_meas_ts > 0.0 else dt
-                meas_vx = (float(cx_full) - last_meas_x) / meas_dt
-                meas_vy = (float(cy_full) - last_meas_y) / meas_dt
-                if EGO_MOTION_COMP_ENABLE:
-                    # Compensate apparent target velocity by adding back camera motion induced by our own mouse output.
-                    cam_vx = clamp(
-                        ctrl_sent_vx_ema * EGO_MOTION_COMP_GAIN_X,
-                        -EGO_MOTION_COMP_MAX_PX_S,
-                        EGO_MOTION_COMP_MAX_PX_S,
-                    )
-                    cam_vy = clamp(
-                        ctrl_sent_vy_ema * EGO_MOTION_COMP_GAIN_Y,
-                        -EGO_MOTION_COMP_MAX_PX_S,
-                        EGO_MOTION_COMP_MAX_PX_S,
-                    )
-                    meas_vx += cam_vx
-                    meas_vy += cam_vy
-                target_vx = (1.0 - MEAS_VELOCITY_BLEND) * vx + (MEAS_VELOCITY_BLEND * meas_vx)
-                target_vy = (1.0 - MEAS_VELOCITY_BLEND) * vy + (MEAS_VELOCITY_BLEND * meas_vy)
-                if used_tracker and tracker_v_valid:
-                    target_vx = (1.0 - TRACKER_VELOCITY_BLEND) * target_vx + (
-                        TRACKER_VELOCITY_BLEND * tracker_vx
-                    )
-                    target_vy = (1.0 - TRACKER_VELOCITY_BLEND) * target_vy + (
-                        TRACKER_VELOCITY_BLEND * tracker_vy
-                    )
-
-                meas_speed = float(np.hypot(meas_vx, meas_vy))
-                if velocity_stop_latched:
-                    if meas_speed >= VELOCITY_STOP_EXIT_THRESHOLD:
-                        velocity_stop_latched = False
-                else:
-                    if meas_speed <= VELOCITY_STOP_ENTER_THRESHOLD:
-                        velocity_stop_latched = True
-
-                if velocity_stop_latched:
-                    # Decay velocity near-stop instead of hard-zeroing to preserve moving-target compensation.
-                    filtered_vx *= VELOCITY_STOP_HOLD_DECAY
-                    filtered_vy *= VELOCITY_STOP_HOLD_DECAY
-                    if np.hypot(filtered_vx, filtered_vy) < VELOCITY_STOP_MIN_KEEP_SPEED:
-                        filtered_vx = 0.0
-                        filtered_vy = 0.0
-                    last_accel_mag *= 0.6
-                else:
-                    dot_motion = (meas_vx * filtered_vx) + (meas_vy * filtered_vy)
-                    if (abs(filtered_vx) + abs(filtered_vy) > 1e-3) and (dot_motion < 0.0):
-                        # Zero-lag response on direction flip (ADAD / abrupt reversal).
-                        filtered_vx = meas_vx
-                        filtered_vy = meas_vy
-
-                    accel_mag = float(
-                        np.hypot(target_vx - filtered_vx, target_vy - filtered_vy) / max(dt, 1e-6)
-                    )
-                    last_accel_mag = accel_mag
-
-                    max_dv = MAX_ACCEL_PX_S2 * dt
-                    dvx = target_vx - filtered_vx
-                    dvy = target_vy - filtered_vy
-                    dv = float(np.hypot(dvx, dvy))
-                    if dv > max_dv and dv > 1e-6:
-                        scale = max_dv / dv
-                        dvx *= scale
-                        dvy *= scale
-                    filtered_vx += dvx
-                    filtered_vy += dvy
-                vx = filtered_vx
-                vy = filtered_vy
-
-                speed = float(np.hypot(vx, vy))
-                if speed > KALMAN_MAX_SPEED_PX_S and speed > 1e-6:
-                    scale = KALMAN_MAX_SPEED_PX_S / speed
-                    vx *= scale
-                    vy *= scale
-                    filtered_vx = vx
-                    filtered_vy = vy
-                    speed = KALMAN_MAX_SPEED_PX_S
-
-                if speed < KALMAN_LEAD_MIN_SPEED:
-                    vx = 0.0
-                    vy = 0.0
-                    ax = 0.0
-                    ay = 0.0
-                    lead_dx = 0.0
-                    lead_dy = 0.0
-                    speed_ratio = 0.0
-                else:
-                    speed_ratio = (speed - ADAPTIVE_SPEED_MIN) / max(
-                        1e-6, (ADAPTIVE_SPEED_MAX - ADAPTIVE_SPEED_MIN)
-                    )
-                    speed_ratio = clamp(speed_ratio, 0.0, 1.0)
-                    delay_comp_s = 0.0
-                    if DELAY_COMPENSATION_ENABLE and speed >= DELAY_COMP_MIN_SPEED:
-                        delay_comp_s = (
-                            max(0.0, ctrl_cmd_age_ema)
-                            + max(0.0, ctrl_send_ema)
-                            + max(0.0, DELAY_COMP_INPUT_APPLY_S)
-                        )
-                        delay_comp_s = clamp(delay_comp_s, 0.0, DELAY_COMP_MAX_S)
-
-                    pipeline_age_s = frame_age
-                    if PREDICTION_PIPELINE_AGE_USE_CURRENT:
-                        pipeline_age_s = max(pipeline_age_s, max(0.0, now_k - frame_ts))
-                    if PREDICTION_HORIZON_USE_CAPTURE_AGE:
-                        pipeline_age_s = max(pipeline_age_s, max(0.0, now_k - capture_ts))
-
-                    lead_time = pipeline_age_s + EXTRA_PIPELINE_LAG_S + delay_comp_s + (LEAD_FRAMES * dt)
-                    if speed >= SPEED_BOOST_THRESHOLD:
-                        lead_time *= SPEED_BOOST_GAIN
-                    if speed >= FAST_TARGET_SPEED:
-                        lead_time += NON_STATIONARY_EXTRA_LEAD_S
-
-                    lead_gain = PREDICTION_LEAD_GAIN_BASE + (
-                        (PREDICTION_LEAD_GAIN_FAST - PREDICTION_LEAD_GAIN_BASE) * speed_ratio
-                    )
-                    pred_ax = float(np.clip(ax, -PREDICTION_MAX_ACCEL_PX_S2, PREDICTION_MAX_ACCEL_PX_S2))
-                    pred_ay = float(np.clip(ay, -PREDICTION_MAX_ACCEL_PX_S2, PREDICTION_MAX_ACCEL_PX_S2))
-                    lead_dx = float(
-                        np.clip(
-                            (vx * lead_time * lead_gain)
-                            + (0.5 * pred_ax * lead_time * lead_time * PREDICTION_ACCEL_GAIN),
-                            -KALMAN_MAX_LEAD_PX,
-                            KALMAN_MAX_LEAD_PX,
-                        )
-                    )
-                    lead_dy = float(
-                        np.clip(
-                            (vy * lead_time * lead_gain)
-                            + (0.5 * pred_ay * lead_time * lead_time * PREDICTION_ACCEL_GAIN),
-                            -KALMAN_MAX_LEAD_PX,
-                            KALMAN_MAX_LEAD_PX,
-                        )
-                    )
-
-                    center_error = float(
-                        np.hypot(float(cx_full) - CENTER[0], float(cy_full) - CENTER[1])
-                    )
-                    near_scale = clamp(
-                        (center_error - LEAD_NEAR_TARGET_INNER_PX)
-                        / max(1e-6, (LEAD_NEAR_TARGET_OUTER_PX - LEAD_NEAR_TARGET_INNER_PX)),
-                        0.0,
-                        1.0,
-                    )
-                    near_scale = max(near_scale, PREDICTION_NEAR_SCALE_FLOOR_FAST * speed_ratio)
-                    conf_norm_lead = clamp(
-                        (measurement_conf - DETECTION_MIN_CONF) / max(1e-6, (1.0 - DETECTION_MIN_CONF)),
-                        0.0,
-                        1.0,
-                    )
-                    conf_scale = LEAD_CONFIDENCE_MIN_SCALE + (
-                        (1.0 - LEAD_CONFIDENCE_MIN_SCALE) * conf_norm_lead
-                    )
-                    conf_floor = LEAD_CONFIDENCE_MIN_SCALE + (
-                        (PREDICTION_CONF_SCALE_FLOOR_FAST - LEAD_CONFIDENCE_MIN_SCALE) * speed_ratio
-                    )
-                    conf_scale = max(conf_scale, conf_floor)
-                    lead_scale = near_scale * conf_scale
-                    lead_scale = max(lead_scale, PREDICTION_MOVING_LEAD_SCALE_FLOOR * speed_ratio)
-                    lead_dx *= lead_scale
-                    lead_dy *= lead_scale
-
-                base_x = (float(cx_full) * (1.0 - KALMAN_POSITION_BLEND)) + (state_x * KALMAN_POSITION_BLEND)
-                base_y = (float(cy_full) * (1.0 - KALMAN_POSITION_BLEND)) + (state_y * KALMAN_POSITION_BLEND)
-                lead_x_raw = base_x + lead_dx
-                lead_y_raw = base_y + lead_dy
-                lead_alpha = LEAD_SMOOTH_ALPHA_SLOW + (
-                    (LEAD_SMOOTH_ALPHA_FAST - LEAD_SMOOTH_ALPHA_SLOW) * speed_ratio
-                )
-                lead_filtered_x = lead_filtered_x + (lead_x_raw - lead_filtered_x) * lead_alpha
-                lead_filtered_y = lead_filtered_y + (lead_y_raw - lead_filtered_y) * lead_alpha
-                lead_x = lead_filtered_x
-                lead_y = lead_filtered_y
-            else:
-                lead_x = float(cx_full)
-                lead_y = float(cy_full)
-                vx = 0.0
-                vy = 0.0
-                ax = 0.0
-                ay = 0.0
-                speed = 0.0
-                speed_ratio = 1.0
-                filtered_vx = 0.0
-                filtered_vy = 0.0
-                lead_filtered_x = lead_x
-                lead_filtered_y = lead_y
-                last_accel_mag = 0.0
-
-            if used_tracker and tracker_v_valid:
-                last_speed = max(speed, tracker_speed)
-            else:
-                last_speed = speed
-            last_meas_ts = now_k
-            last_meas_x = float(cx_full)
-            last_meas_y = float(cy_full)
-
-            if abs(vx) >= AIM_EDGE_SPEED_MIN and AIM_LEAD_EDGE_FACTOR > 0.0:
-                box_left_full = float(cap["left"] + x1)
-                box_right_full = float(cap["left"] + x2)
-                edge_x = box_left_full if vx < 0.0 else box_right_full
-
-                # If target is moving away from center, push harder to the leading edge.
-                rel_x = lead_x - CENTER[0]
-                trailing = (vx * rel_x) > 0.0
-                edge_blend = AIM_LEAD_EDGE_FACTOR * (
-                    AIM_EDGE_TRAILING_MULT if trailing else AIM_EDGE_NON_TRAILING_MULT
-                )
-                edge_blend = clamp(edge_blend, 0.0, 1.0)
-                aim_x = (lead_x * (1.0 - edge_blend)) + (edge_x * edge_blend)
-            else:
-                aim_x = lead_x
-
-            if CATCHUP_ENABLE and abs(vx) >= CATCHUP_MIN_SPEED:
-                motion_sign_x = -1.0 if vx < 0.0 else 1.0
-                rel_along = (aim_x - CENTER[0]) * motion_sign_x
-                if rel_along > 0.0:
-                    if catchup_has_prev:
-                        progress = catchup_rel_prev - rel_along
-                        if progress < CATCHUP_MIN_PROGRESS_PX:
-                            catchup_gain = min(CATCHUP_GAIN_MAX, catchup_gain + CATCHUP_GAIN_UP)
-                        else:
-                            catchup_gain = max(0.0, catchup_gain - CATCHUP_GAIN_DOWN)
-                    catchup_rel_prev = rel_along
-                    catchup_has_prev = True
-                else:
-                    catchup_gain = max(0.0, catchup_gain - CATCHUP_GAIN_DOWN)
-                    catchup_rel_prev = 0.0
-                    catchup_has_prev = False
-            else:
-                catchup_gain = max(0.0, catchup_gain - CATCHUP_GAIN_DOWN)
-                catchup_rel_prev = 0.0
-                catchup_has_prev = False
-
-            if catchup_gain > 0.0:
-                base_dx = aim_x - CENTER[0]
-                extra_dx = base_dx * (catchup_gain * CATCHUP_CENTER_SCALE)
-                extra_dx = clamp(extra_dx, -CATCHUP_MAX_EXTRA_PX, CATCHUP_MAX_EXTRA_PX)
-                aim_x += extra_dx
-
-            aim_y = lead_y - (box_h * HEAD_Y_BIAS if local_aimmode == 0 else 0)
-
-            # PID output: correct the residual screen-space offset to zero.
-            error_x = aim_x - CENTER[0]
-            error_y = aim_y - CENTER[1]
-            error_mag = float(np.hypot(error_x, error_y))
-            if BEZIER_CURVE_ENABLED:
-                error_x, error_y = apply_bezier_offset(error_x, error_y, bezier_curve_sign)
-
-            pid_dt = float(np.clip(now_k - last_pid_ts, KALMAN_MIN_DT, KALMAN_MAX_DT))
-            last_pid_ts = now_k
-
-            lag_bias_term_x = 0.0
-            lag_bias_term_y = 0.0
-            moving_bias_active = False
-            if MOVING_LAG_BIAS_ENABLE:
-                moving_bias_active = speed >= MOVING_LAG_BIAS_MIN_SPEED
-
-                align_x = (error_x * vx) > 0.0
-                align_y = (error_y * vy) > 0.0
-                use_x = moving_bias_active and (abs(error_x) >= MOVING_LAG_BIAS_MIN_ERROR_PX)
-                use_y = moving_bias_active and (abs(error_y) >= MOVING_LAG_BIAS_MIN_ERROR_PX)
-                if MOVING_LAG_BIAS_ALIGN_ONLY:
-                    use_x = use_x and align_x
-                    use_y = use_y and align_y
-
-                if use_x:
-                    if (
-                        (moving_lag_bias_x * error_x) < 0.0
-                        and abs(error_x) <= MOVING_LAG_BIAS_SIGN_RESET_ERROR_PX
-                    ):
-                        moving_lag_bias_x *= MOVING_LAG_BIAS_SIGN_RESET_DECAY
-                    moving_lag_bias_x += error_x * pid_dt * MOVING_LAG_BIAS_KI_X
-                    moving_lag_bias_x = clamp(
-                        moving_lag_bias_x,
-                        -MOVING_LAG_BIAS_MAX_X,
-                        MOVING_LAG_BIAS_MAX_X,
-                    )
-                else:
-                    moving_lag_bias_x *= MOVING_LAG_BIAS_DECAY
-                    if abs(moving_lag_bias_x) < 1e-4:
-                        moving_lag_bias_x = 0.0
-
-                if use_y:
-                    if (
-                        (moving_lag_bias_y * error_y) < 0.0
-                        and abs(error_y) <= MOVING_LAG_BIAS_SIGN_RESET_ERROR_PX
-                    ):
-                        moving_lag_bias_y *= MOVING_LAG_BIAS_SIGN_RESET_DECAY
-                    moving_lag_bias_y += error_y * pid_dt * MOVING_LAG_BIAS_KI_Y
-                    moving_lag_bias_y = clamp(
-                        moving_lag_bias_y,
-                        -MOVING_LAG_BIAS_MAX_Y,
-                        MOVING_LAG_BIAS_MAX_Y,
-                    )
-                else:
-                    moving_lag_bias_y *= MOVING_LAG_BIAS_DECAY
-                    if abs(moving_lag_bias_y) < 1e-4:
-                        moving_lag_bias_y = 0.0
-
-                lag_bias_term_x = moving_lag_bias_x
-                lag_bias_term_y = moving_lag_bias_y
-                if moving_bias_active:
-                    # Avoid near-center ping-pong from a large accumulated lag-bias term.
-                    lag_cap_w = clamp(
-                        error_mag / max(1e-6, MOVING_LAG_BIAS_NEAR_ERROR_PX),
-                        0.0,
-                        1.0,
-                    )
-                    lag_cap = MOVING_LAG_BIAS_NEAR_CAP_PX + (
-                        (MOVING_LAG_BIAS_FAR_CAP_PX - MOVING_LAG_BIAS_NEAR_CAP_PX) * lag_cap_w
-                    )
-                    lag_bias_term_x = clamp(lag_bias_term_x, -lag_cap, lag_cap)
-                    lag_bias_term_y = clamp(lag_bias_term_y, -lag_cap, lag_cap)
-
-            if pid_enable:
-                measurement_x = CENTER[0] - aim_x
-                measurement_y = CENTER[1] - aim_y
-                if abs(error_x) <= PID_MICRO_ERROR_PX:
-                    pid_x.reset()
-                    desired_x = lag_bias_term_x
-                else:
-                    x_soft_zone = abs(error_x) <= PID_SOFT_ERROR_PX
-                    desired_x = pid_x.update(
-                        0.0,
-                        measurement_x,
-                        pid_dt,
-                        integrate=not x_soft_zone,
-                        integral_decay=PID_SOFT_ZONE_GAIN if x_soft_zone else 1.0,
-                    )
-                    if x_soft_zone:
-                        desired_x *= PID_SOFT_ZONE_GAIN
-                    desired_x += lag_bias_term_x
-
-                if abs(error_y) <= PID_MICRO_ERROR_PX:
-                    pid_y.reset()
-                    desired_y = lag_bias_term_y
-                else:
-                    y_soft_zone = abs(error_y) <= PID_SOFT_ERROR_PX
-                    desired_y = pid_y.update(
-                        0.0,
-                        measurement_y,
-                        pid_dt,
-                        integrate=not y_soft_zone,
-                        integral_decay=PID_SOFT_ZONE_GAIN if y_soft_zone else 1.0,
-                    )
-                    if y_soft_zone:
-                        desired_y *= PID_SOFT_ZONE_GAIN
-                    desired_y += lag_bias_term_y
-            else:
-                desired_x = error_x + lag_bias_term_x
-                desired_y = error_y + lag_bias_term_y
-
-            dx = int(round(clamp(desired_x, -RAW_MAX_STEP_X, RAW_MAX_STEP_X)))
-            dy = int(round(clamp(desired_y, -RAW_MAX_STEP_Y, RAW_MAX_STEP_Y)))
-
-            focus_x = clamp(lead_x + (vx * PREDICTIVE_CAPTURE_LEAD_S), 0, SCREEN_W - 1)
-            focus_y = clamp(lead_y + (vy * PREDICTIVE_CAPTURE_LEAD_S), 0, SCREEN_H - 1)
-
-            with shared_lock:
-                state["target_found"] = True
-                state["last_target_full"] = (int(cx_full), int(cy_full))
-                state["capture_focus_full"] = (int(focus_x), int(focus_y))
-                state["target_speed"] = speed
-                state["target_cls"] = int(selected_cls)
-                state["aim_dx"] = dx
-                state["aim_dy"] = dy
-                state["target_ts"] = now_k
-                state["aim_seq"] += 1
-
-            put_latest(
-                control_queue,
-                {
-                    "dx": dx,
-                    "dy": dy,
-                    "ts": now_k,
-                    "frame_ts": frame_ts,
-                    "capture_ts": capture_ts,
-                },
-            )
-            perf.record_inference(
-                frame_age_s=frame_age,
-                loop_s=time.perf_counter() - loop_perf_start,
-                stale_drop=False,
-                target_found=True,
-                yolo_s=yolo_elapsed_s,
-                tracker_s=tracker_elapsed_s,
-                backend_pre_s=backend_pre_s,
-                backend_exec_s=backend_exec_s,
-                backend_post_s=backend_post_s,
-                cmd_latency_s=max(0.0, now_k - frame_ts),
-            )
-
-            if DEBUG_LOG and (not used_tracker):
-                print(
-                    f"[DETECTED] cls={selected_cls} at ({cx_full},{cy_full}) "
-                    f"pred=({int(lead_x)},{int(lead_y)}) v=({int(vx)},{int(vy)}) s={int(speed)}"
-                )
-
     def inference_loop_simple():
         nonlocal running
         last_backend_err_ts = 0.0
         last_pid_tick = time.perf_counter()
         last_track_tick = 0.0
+        last_box_w = 0.0
         last_box_h = 0.0
         lost_frames = 0
         active_target_cls = -1
@@ -4335,6 +3541,9 @@ def main():
             smoothing_alpha=pid_snapshot["tracking_alpha"],
             velocity_alpha=pid_snapshot["tracking_velocity_alpha"],
         )
+        gain_estimator = EgoMotionGainEstimator()
+        last_ego_gain_measure_enable = None
+        last_ego_gain_log_bucket = -1
         with shared_lock:
             state["tracking_strategy"] = last_runtime_tracking_strategy
             state["use_kalman"] = last_runtime_tracking_strategy == TRACKING_STRATEGY_KALMAN
@@ -4343,6 +3552,7 @@ def main():
             with shared_lock:
                 local_mode = state["mode"]
                 local_aimmode = state["aimmode"]
+                local_tracking_require_rmb = bool(state.get("tracking_require_rmb", False))
                 local_tracking_strategy = normalize_tracking_strategy(
                     state.get("tracking_strategy", TRACKING_STRATEGY_DEFAULT)
                 )
@@ -4352,6 +3562,8 @@ def main():
                 prev_target_ts = float(state.get("target_ts", 0.0))
                 ctrl_sent_vx_ema = float(state.get("ctrl_sent_vx_ema", 0.0))
                 ctrl_sent_vy_ema = float(state.get("ctrl_sent_vy_ema", 0.0))
+                ctrl_sent_vx_last = float(state.get("ctrl_sent_vx_last", 0.0))
+                ctrl_sent_vy_last = float(state.get("ctrl_sent_vy_last", 0.0))
 
             pid_snapshot = pid_runtime.snapshot()
             pid_version = int(pid_snapshot["version"])
@@ -4377,6 +3589,38 @@ def main():
             ego_motion_comp_enable = bool(pid_snapshot["ego_motion_comp_enable"])
             ego_motion_comp_gain_x = float(pid_snapshot["ego_motion_comp_gain_x"])
             ego_motion_comp_gain_y = float(pid_snapshot["ego_motion_comp_gain_y"])
+            ego_motion_error_gate_enable = bool(
+                pid_snapshot.get("ego_motion_error_gate_enable", EGO_MOTION_ERROR_GATE_ENABLE)
+            )
+            ego_motion_error_gate_px = float(
+                pid_snapshot.get("ego_motion_error_gate_px", EGO_MOTION_ERROR_GATE_PX)
+            )
+            ego_motion_error_gate_normalize_by_box = bool(
+                pid_snapshot.get(
+                    "ego_motion_error_gate_normalize_by_box",
+                    EGO_MOTION_ERROR_GATE_NORMALIZE_BY_BOX,
+                )
+            )
+            ego_motion_error_gate_norm_threshold = float(
+                pid_snapshot.get(
+                    "ego_motion_error_gate_norm_threshold",
+                    EGO_MOTION_ERROR_GATE_NORM_THRESHOLD,
+                )
+            )
+            ego_motion_reset_on_switch = bool(
+                pid_snapshot.get("ego_motion_reset_on_switch", EGO_MOTION_RESET_ON_SWITCH)
+            )
+            ego_gain_measure_enable = bool(pid_snapshot.get("ego_gain_measure_enable", EGO_GAIN_MEASURE_ENABLE))
+            if ego_gain_measure_enable != last_ego_gain_measure_enable:
+                gain_estimator.reset(clear_samples=True)
+                sync_ego_gain_state(
+                    shared_lock,
+                    state,
+                    ego_gain_measure_enable,
+                    gain_estimator.snapshot(),
+                )
+                last_ego_gain_measure_enable = ego_gain_measure_enable
+                last_ego_gain_log_bucket = -1
             target_tracker.configure(
                 process_noise=pid_snapshot["kalman_process_noise"],
                 measurement_noise=pid_snapshot["kalman_measurement_noise"],
@@ -4395,9 +3639,11 @@ def main():
                 pid_y.reset()
                 active_target_cls = -1
                 lost_frames = 0
+                last_box_w = 0.0
                 last_box_h = 0.0
                 last_track_tick = 0.0
                 last_pid_tick = time.perf_counter()
+                gain_estimator.clear_interval()
                 drain_queue(control_queue)
                 with shared_lock:
                     state["tracking_strategy"] = tracking_strategy
@@ -4416,7 +3662,8 @@ def main():
                     state["tracking_strategy"] = tracking_strategy
                     state["use_kalman"] = use_kalman
 
-            if local_mode == 0:
+            tracking_input_active = (not local_tracking_require_rmb) or is_vk_pressed(VK_RBUTTON)
+            if local_mode == 0 or not tracking_input_active:
                 with shared_lock:
                     state["target_found"] = False
                     state["last_target_full"] = CENTER
@@ -4425,14 +3672,17 @@ def main():
                     state["target_cls"] = -1
                     state["aim_dx"] = 0
                     state["aim_dy"] = 0
+                drain_queue(control_queue)
                 target_tracker.reset()
                 pid_x.reset()
                 pid_y.reset()
                 active_target_cls = -1
                 lost_frames = 0
+                last_box_w = 0.0
                 last_box_h = 0.0
                 last_track_tick = 0.0
                 last_pid_tick = time.perf_counter()
+                gain_estimator.clear_interval()
                 time.sleep(0.002)
                 continue
 
@@ -4455,6 +3705,7 @@ def main():
 
             frame_age = max(0.0, time.time() - frame_ts)
             if frame_age > MAX_FRAME_AGE_S:
+                gain_estimator.clear_interval()
                 perf.record_inference(
                     frame_age_s=frame_age,
                     loop_s=time.perf_counter() - loop_perf_start,
@@ -4482,11 +3733,14 @@ def main():
                 pid_y.reset()
                 active_target_cls = -1
                 lost_frames = 0
+                last_box_w = 0.0
                 last_box_h = 0.0
                 last_track_tick = 0.0
                 last_pid_tick = time.perf_counter()
+                gain_estimator.clear_interval()
 
             selected_detection = None
+            selected_meta = {"locked_idx": None, "selected_idx": None, "switched": False}
             try:
                 yolo_t0 = time.perf_counter()
                 query_classes = target_classes if target_classes.size > 1 else int(target_classes[0])
@@ -4496,6 +3750,7 @@ def main():
                 backend_exec_s = getattr(backend, "last_infer_s", None)
                 backend_post_s = getattr(backend, "last_postprocess_s", None)
             except Exception as e:
+                gain_estimator.clear_interval()
                 now_err = time.time()
                 if now_err - last_backend_err_ts > 1.0:
                     print(f"[WARN] backend inference failed: {e}")
@@ -4547,7 +3802,7 @@ def main():
                             and target_age_s <= TARGET_TIMEOUT_S
                         ):
                             locked_point = (float(prev_tx), float(prev_ty))
-                    selected_detection = pick_sticky_target(
+                    selected_detection, selected_meta = pick_sticky_target(
                         detections,
                         CENTER,
                         locked_point,
@@ -4556,9 +3811,10 @@ def main():
 
             now_k = time.time()
             now_tick = time.perf_counter()
+            raw_track_dt = (now_tick - last_track_tick) if last_track_tick > 0.0 else KALMAN_MIN_DT
             dt = float(
                 np.clip(
-                    now_tick - last_track_tick if last_track_tick > 0.0 else KALMAN_MIN_DT,
+                    raw_track_dt,
                     KALMAN_MIN_DT,
                     KALMAN_MAX_DT,
                 )
@@ -4568,15 +3824,55 @@ def main():
 
             raw_meas_x = None
             raw_meas_y = None
+            target_switched = False
             if selected_detection is not None:
                 raw_meas_x = float(selected_detection["x"])
                 raw_meas_y = float(selected_detection["y"])
+                target_switched = bool(selected_meta.get("switched", False))
+                if target_switched and ego_motion_reset_on_switch:
+                    reset_ego_motion_state(shared_lock, state)
+                    ctrl_sent_vx_ema = 0.0
+                    ctrl_sent_vy_ema = 0.0
+                    ctrl_sent_vx_last = 0.0
+                    ctrl_sent_vy_last = 0.0
+                    gain_estimator.clear_interval()
+                if ego_gain_measure_enable:
+                    accepted_x, accepted_y = gain_estimator.observe(
+                        raw_meas_x,
+                        raw_meas_y,
+                        raw_track_dt,
+                        ctrl_sent_vx_last,
+                        ctrl_sent_vy_last,
+                    )
+                    if accepted_x or accepted_y:
+                        gain_snapshot = gain_estimator.snapshot()
+                        sync_ego_gain_state(
+                            shared_lock,
+                            state,
+                            ego_gain_measure_enable,
+                            gain_snapshot,
+                        )
+                        log_bucket = max(
+                            gain_snapshot["samples_x"],
+                            gain_snapshot["samples_y"],
+                        ) // max(1, int(EGO_GAIN_MEASURE_LOG_INTERVAL))
+                        if log_bucket > 0 and log_bucket > last_ego_gain_log_bucket:
+                            print(
+                                "[EGO_GAIN] "
+                                f"x median={gain_snapshot['median_x']:.3f} mean={gain_snapshot['mean_x']:.3f} n={gain_snapshot['samples_x']} "
+                                f"| y median={gain_snapshot['median_y']:.3f} mean={gain_snapshot['mean_y']:.3f} n={gain_snapshot['samples_y']}"
+                            )
+                            last_ego_gain_log_bucket = log_bucket
+                else:
+                    gain_estimator.clear_interval()
                 target_tracker.update(raw_meas_x, raw_meas_y)
                 active_target_cls = int(selected_detection["cls"])
                 lost_frames = 0
                 x1, y1, x2, y2 = selected_detection["bbox"]
+                last_box_w = float(max(1, x2 - x1))
                 last_box_h = float(max(1, y2 - y1))
             elif not target_tracker.initialized:
+                gain_estimator.clear_interval()
                 with shared_lock:
                     state["target_found"] = False
                     state["last_target_full"] = CENTER
@@ -4598,6 +3894,7 @@ def main():
                 )
                 continue
             else:
+                gain_estimator.clear_interval()
                 lost_frames += 1
                 if lost_frames > target_max_lost_frames:
                     target_tracker.reset()
@@ -4605,8 +3902,10 @@ def main():
                     pid_y.reset()
                     active_target_cls = -1
                     lost_frames = 0
+                    last_box_w = 0.0
                     last_box_h = 0.0
                     last_pid_tick = now_tick
+                    gain_estimator.clear_interval()
                     drain_queue(control_queue)
                     with shared_lock:
                         state["target_found"] = False
@@ -4631,18 +3930,50 @@ def main():
 
             ego_vx = 0.0
             ego_vy = 0.0
+            ego_gate_x = 1.0
+            ego_gate_y = 1.0
             track_x, track_y, vx, vy, _, _ = target_tracker.get_state()
             ff_scale = target_tracker.feedforward_scale()
             lead_time_offset = (dt * ff_scale) if use_kalman else 0.0
             prediction_lead_time = max(0.0, float(prediction_time) - lead_time_offset)
+            base_predicted_x = track_x + (vx * prediction_lead_time)
+            base_predicted_y = track_y + (vy * prediction_lead_time)
+            base_aim_y = base_predicted_y - (last_box_h * HEAD_Y_BIAS if local_aimmode == 0 else 0.0)
+            if ego_motion_error_gate_enable:
+                if ego_motion_error_gate_normalize_by_box and ego_motion_error_gate_norm_threshold > 1e-6:
+                    norm_box_w = max(1.0, float(last_box_w))
+                    norm_box_h = max(1.0, float(last_box_h))
+                    normalized_error_x = abs(base_predicted_x - CENTER[0]) / norm_box_w
+                    normalized_error_y = abs(base_aim_y - CENTER[1]) / norm_box_h
+                    ego_gate_x = clamp(
+                        1.0 - (normalized_error_x / ego_motion_error_gate_norm_threshold),
+                        0.0,
+                        1.0,
+                    )
+                    ego_gate_y = clamp(
+                        1.0 - (normalized_error_y / ego_motion_error_gate_norm_threshold),
+                        0.0,
+                        1.0,
+                    )
+                elif ego_motion_error_gate_px > 1e-6:
+                    ego_gate_x = clamp(
+                        1.0 - (abs(base_predicted_x - CENTER[0]) / ego_motion_error_gate_px),
+                        0.0,
+                        1.0,
+                    )
+                    ego_gate_y = clamp(
+                        1.0 - (abs(base_aim_y - CENTER[1]) / ego_motion_error_gate_px),
+                        0.0,
+                        1.0,
+                    )
             if ego_motion_comp_enable and ff_scale > 0.0:
                 ego_vx = clamp(
-                    ctrl_sent_vx_ema * ego_motion_comp_gain_x * ff_scale,
+                    ctrl_sent_vx_ema * ego_motion_comp_gain_x * ff_scale * ego_gate_x,
                     -EGO_MOTION_COMP_MAX_PX_S,
                     EGO_MOTION_COMP_MAX_PX_S,
                 )
                 ego_vy = clamp(
-                    ctrl_sent_vy_ema * ego_motion_comp_gain_y * ff_scale,
+                    ctrl_sent_vy_ema * ego_motion_comp_gain_y * ff_scale * ego_gate_y,
                     -EGO_MOTION_COMP_MAX_PX_S,
                     EGO_MOTION_COMP_MAX_PX_S,
                 )
@@ -4726,6 +4057,7 @@ def main():
                         f" raw=({int(raw_meas_x)},{int(raw_meas_y)})"
                         f" cmdV=({int(ctrl_sent_vx_ema)},{int(ctrl_sent_vy_ema)})"
                         f" egoVel=({int(ego_vx)},{int(ego_vy)})"
+                        f" egoGate=({ego_gate_x:.2f},{ego_gate_y:.2f})"
                         f" lead={prediction_lead_time:.3f}s"
                     )
                 print(
@@ -4745,6 +4077,8 @@ def main():
                 with shared_lock:
                     state["ctrl_sent_vx_ema"] = float(state.get("ctrl_sent_vx_ema", 0.0)) * EGO_MOTION_COMP_DECAY
                     state["ctrl_sent_vy_ema"] = float(state.get("ctrl_sent_vy_ema", 0.0)) * EGO_MOTION_COMP_DECAY
+                    state["ctrl_sent_vx_last"] = 0.0
+                    state["ctrl_sent_vy_last"] = 0.0
                 continue
 
             now = time.time()
@@ -4757,6 +4091,8 @@ def main():
                 with shared_lock:
                     state["ctrl_sent_vx_ema"] = float(state.get("ctrl_sent_vx_ema", 0.0)) * EGO_MOTION_COMP_DECAY
                     state["ctrl_sent_vy_ema"] = float(state.get("ctrl_sent_vy_ema", 0.0)) * EGO_MOTION_COMP_DECAY
+                    state["ctrl_sent_vx_last"] = 0.0
+                    state["ctrl_sent_vy_last"] = 0.0
                 perf.record_control(
                     cmd_age_s=cmd_age,
                     sent=False,
@@ -4772,6 +4108,8 @@ def main():
                 with shared_lock:
                     state["ctrl_sent_vx_ema"] = float(state.get("ctrl_sent_vx_ema", 0.0)) * EGO_MOTION_COMP_DECAY
                     state["ctrl_sent_vy_ema"] = float(state.get("ctrl_sent_vy_ema", 0.0)) * EGO_MOTION_COMP_DECAY
+                    state["ctrl_sent_vx_last"] = 0.0
+                    state["ctrl_sent_vy_last"] = 0.0
                 perf.record_control(
                     cmd_age_s=cmd_age,
                     sent=False,
@@ -4794,6 +4132,8 @@ def main():
                 with shared_lock:
                     state["ctrl_sent_vx_ema"] = float(state.get("ctrl_sent_vx_ema", 0.0)) * EGO_MOTION_COMP_DECAY
                     state["ctrl_sent_vy_ema"] = float(state.get("ctrl_sent_vy_ema", 0.0)) * EGO_MOTION_COMP_DECAY
+                    state["ctrl_sent_vx_last"] = 0.0
+                    state["ctrl_sent_vy_last"] = 0.0
                 perf.record_control(
                     cmd_age_s=cmd_age,
                     sent=False,
@@ -4817,10 +4157,14 @@ def main():
                         DELAY_COMP_EMA_ALPHA,
                     )
                     last_send_tick = float(state.get("ctrl_last_send_tick", 0.0))
+                    state["ctrl_sent_vx_last"] = 0.0
+                    state["ctrl_sent_vy_last"] = 0.0
                     if last_send_tick > 0.0:
                         send_dt = max(1e-4, send_end_tick - last_send_tick)
                         sent_vx = clamp(float(dx) / send_dt, -EGO_MOTION_COMP_MAX_PX_S, EGO_MOTION_COMP_MAX_PX_S)
                         sent_vy = clamp(float(dy) / send_dt, -EGO_MOTION_COMP_MAX_PX_S, EGO_MOTION_COMP_MAX_PX_S)
+                        state["ctrl_sent_vx_last"] = sent_vx
+                        state["ctrl_sent_vy_last"] = sent_vy
                         state["ctrl_sent_vx_ema"] = ema_update_signed(
                             float(state.get("ctrl_sent_vx_ema", 0.0)),
                             sent_vx,
@@ -4836,6 +4180,8 @@ def main():
                 with shared_lock:
                     state["ctrl_sent_vx_ema"] = float(state.get("ctrl_sent_vx_ema", 0.0)) * EGO_MOTION_COMP_DECAY
                     state["ctrl_sent_vy_ema"] = float(state.get("ctrl_sent_vy_ema", 0.0)) * EGO_MOTION_COMP_DECAY
+                    state["ctrl_sent_vx_last"] = 0.0
+                    state["ctrl_sent_vy_last"] = 0.0
             perf.record_control(
                 cmd_age_s=cmd_age,
                 sent=sent_ok,
@@ -4941,6 +4287,21 @@ def main():
                 freq = 1200 if aimmode == 0 else 600
                 print(f"AimMode: {aimmode}")
                 winsound.Beep(freq, 100)
+
+            if is_vk_pressed(VK_F7) and now - last_tracking_gate_toggle > 0.2:
+                tracking_require_rmb = not tracking_require_rmb
+                with shared_lock:
+                    state["tracking_require_rmb"] = tracking_require_rmb
+                    if tracking_require_rmb and not is_vk_pressed(VK_RBUTTON):
+                        state["target_found"] = False
+                        state["target_cls"] = -1
+                drain_queue(control_queue)
+                last_tracking_gate_toggle = now
+                print(
+                    "Tracking gate: "
+                    + ("RMB only" if tracking_require_rmb else "always on")
+                )
+                winsound.Beep(1400 if tracking_require_rmb else 800, 100)
 
             time.sleep(SLEEP_TIME)
         except KeyboardInterrupt:
